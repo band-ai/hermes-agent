@@ -1467,6 +1467,81 @@ def _resolve_runtime_agent_kwargs() -> dict:
     }
 
 
+_OLLAMA_SERVE_WAIT_SECS = 15.0
+
+
+def _is_local_ollama_entry(entry: dict) -> bool:
+    """True when a fallback entry targets a local Ollama server."""
+    if str(entry.get("provider") or "").strip().lower() != "ollama":
+        return False
+    base_url = str(entry.get("base_url") or "").strip()
+    if not base_url:
+        return True  # bare `provider: ollama` implies the default local server
+    try:
+        from urllib.parse import urlparse
+
+        host = (urlparse(base_url).hostname or "").lower()
+    except Exception:
+        return False
+    return host in ("localhost", "127.0.0.1", "::1", "0.0.0.0")
+
+
+def _ensure_local_ollama_serve(base_url: str) -> None:
+    """Start ``ollama serve`` when a local Ollama fallback isn't reachable.
+
+    The fallback chain can engage at any moment (primary auth failure or
+    429), long after gateway boot — so the server is health-checked and
+    started lazily at resolution time rather than at startup.  Best-effort:
+    failures are logged and resolution proceeds, since
+    resolve_runtime_provider only builds credentials and doesn't need the
+    server up.
+    """
+    import shutil
+    import subprocess
+    import urllib.request
+    from urllib.parse import urlparse
+
+    parsed = urlparse(base_url or "http://127.0.0.1:11434")
+    root = f"{parsed.scheme or 'http'}://{parsed.netloc or '127.0.0.1:11434'}"
+    probe = f"{root}/api/version"
+
+    def _is_up() -> bool:
+        try:
+            with urllib.request.urlopen(probe, timeout=1.5):
+                return True
+        except Exception:
+            return False
+
+    if _is_up():
+        return
+    binary = shutil.which("ollama")
+    if not binary:
+        logger.warning(
+            "Ollama fallback configured but no `ollama` binary on PATH — skipping auto-start"
+        )
+        return
+    logger.info("Local Ollama not responding at %s — starting `ollama serve`", root)
+    try:
+        subprocess.Popen(
+            [binary, "serve"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,  # detach so it survives gateway restarts
+        )
+    except Exception as exc:
+        logger.warning("Failed to start `ollama serve`: %s", exc)
+        return
+    deadline = time.monotonic() + _OLLAMA_SERVE_WAIT_SECS
+    while time.monotonic() < deadline:
+        if _is_up():
+            logger.info("`ollama serve` is up at %s", root)
+            return
+        time.sleep(0.5)
+    logger.warning(
+        "`ollama serve` did not become ready within %.0fs", _OLLAMA_SERVE_WAIT_SECS
+    )
+
+
 def _try_resolve_fallback_provider() -> dict | None:
     """Attempt to resolve credentials from the fallback_model/fallback_providers config."""
     from hermes_cli.runtime_provider import resolve_runtime_provider
@@ -1482,6 +1557,8 @@ def _try_resolve_fallback_provider() -> dict | None:
             return None
         for entry in fb_list:
             try:
+                if _is_local_ollama_entry(entry):
+                    _ensure_local_ollama_serve(str(entry.get("base_url") or ""))
                 explicit_api_key = entry.get("api_key")
                 if not explicit_api_key:
                     key_env = str(

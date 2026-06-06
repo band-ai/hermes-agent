@@ -174,6 +174,58 @@ class TestResolveProviderClientNamedCustom:
         assert client is None
 
 
+class TestResolveProviderClientLocalServerAliases:
+    """Local-server aliases (ollama, vllm, …) route through the custom path.
+
+    hermes_cli.auth.resolve_provider maps them to "custom"; the central
+    router must honor that too, or a ``fallback_providers``/auxiliary entry
+    like ``provider: ollama`` + base_url fails as "unknown provider" at
+    fallback-activation time even though gateway-side resolution accepts it.
+    """
+
+    def test_ollama_with_explicit_base_url(self, tmp_path):
+        from agent.auxiliary_client import resolve_provider_client
+        client, model = resolve_provider_client(
+            "ollama", "gemma4",
+            explicit_base_url="http://127.0.0.1:11434/v1",
+        )
+        assert client is not None
+        assert model == "gemma4"
+        assert "127.0.0.1:11434" in str(client.base_url)
+
+    def test_vllm_alias_also_routes_to_custom(self, tmp_path):
+        from agent.auxiliary_client import resolve_provider_client
+        client, model = resolve_provider_client(
+            "vllm", "my-model",
+            explicit_base_url="http://127.0.0.1:8000/v1",
+        )
+        assert client is not None
+        assert model == "my-model"
+
+    def test_named_custom_entry_still_wins_over_alias_reroute(self, tmp_path):
+        """A user-declared custom_providers entry named "ollama" is preferred."""
+        _write_config(tmp_path, {
+            "model": {"default": "test"},
+            "custom_providers": [
+                {"name": "ollama", "base_url": "http://named.local/v1", "api_key": "k"},
+            ],
+        })
+        from agent.auxiliary_client import resolve_provider_client
+        client, model = resolve_provider_client(
+            "ollama", "gemma4",
+            explicit_base_url="http://127.0.0.1:11434/v1",
+        )
+        assert client is not None
+        assert "named.local" in str(client.base_url)
+
+    def test_unknown_provider_still_fails_cleanly(self, tmp_path):
+        """Typos must not be swallowed by the alias reroute."""
+        from agent.auxiliary_client import resolve_provider_client
+        client, model = resolve_provider_client("foobar-typo", "test")
+        assert client is None
+        assert model is None
+
+
 class TestResolveProviderClientModelNormalization:
     """Direct-provider auxiliary routing should normalize models like main runtime."""
 

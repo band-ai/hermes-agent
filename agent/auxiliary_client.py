@@ -3789,6 +3789,32 @@ def resolve_provider_client(
 
     pconfig = PROVIDER_REGISTRY.get(provider)
     if pconfig is None:
+        # Local-server aliases (ollama, vllm, llamacpp, …) resolve to
+        # "custom" in hermes_cli.auth — honor them here too so a fallback
+        # or auxiliary entry like ``provider: ollama`` + base_url builds a
+        # client instead of failing as unknown (mirrors the alias parity
+        # fix in runtime_provider, #27132).  Named custom_providers entries
+        # under the alias name were already preferred above.
+        # resolve_provider raises for genuine typos, so those still fall
+        # through to the unknown-provider warning.
+        try:
+            from hermes_cli.auth import resolve_provider as _resolve_alias
+
+            _alias_target = _resolve_alias(provider)
+        except Exception:
+            _alias_target = None
+        if _alias_target == "custom":
+            return resolve_provider_client(
+                "custom",
+                model=model,
+                async_mode=async_mode,
+                raw_codex=raw_codex,
+                explicit_base_url=explicit_base_url,
+                explicit_api_key=explicit_api_key,
+                api_mode=api_mode,
+                main_runtime=main_runtime,
+                is_vision=is_vision,
+            )
         logger.warning("resolve_provider_client: unknown provider %r", provider)
         return None, None
 
